@@ -2,8 +2,9 @@
 
 use std::marker::PhantomData;
 
-use nalgebra::{DVector, RealField};
+use nalgebra::{DMatrixViewMut, DVector, DVectorViewMut, RealField};
 use crate::{ops::serial::spsolve_csc_lower_triangular, ops::Op, CscMatrix};
+use crate::factorization::solver::DirectSparseSolver;
 
 use super::ordering::{AmdOrdering, SparseOrdering};
 
@@ -787,6 +788,62 @@ pub struct SimplicialLLT<T: RealField + Copy, O: SparseOrdering = AmdOrdering> {
     base: SimplicialCholeskyBase<T, O>,
 }
 
+impl<T: RealField + Copy, O: SparseOrdering> DirectSparseSolver<T> for SimplicialLLT<T, O> {
+    fn solve_mut<'a>(&'a self, b: impl Into<DVectorViewMut<'a, T>>) {
+        let mut b = b.into();
+        if let (Some(l), Some(sym)) = (&self.base.l_matrix, &self.base.symbolic) {
+            let mut x = if !O::is_natural() {
+                let mut pb = DVector::zeros(b.len());
+                for (new_idx, &old_idx) in sym.perm.iter().enumerate() {
+                    pb[new_idx] = b[old_idx];
+                }
+                pb
+            } else {
+                b.clone_owned()
+            };
+
+            spsolve_csc_lower_triangular(Op::NoOp(l), &mut x).unwrap();
+
+            let n = x.len();
+            let l_col_offsets = l.col_offsets();
+            let l_row_indices = l.row_indices();
+            let l_values = l.values();
+
+            for i in (0..n).rev() {
+                let col_start = l_col_offsets[i];
+                let col_end = l_col_offsets[i + 1];
+                let l_ii = l_values[col_start];
+
+                let mut dot = T::zero();
+                for idx in (col_start + 1)..col_end {
+                    let j = l_row_indices[idx];
+                    let val = l_values[idx];
+                    dot += val * x[j];
+                }
+
+                x[i] = (x[i] - dot) / l_ii;
+            }
+
+            if !O::is_natural() {
+                for (new_idx, &old_idx) in sym.perm.iter().enumerate() {
+                    b[old_idx] = x[new_idx];
+                }
+            } else {
+                b.copy_from(&x);
+            }
+        }
+    }
+
+    fn solve_matrix_mut<'a>(&'a self, b: impl Into<DMatrixViewMut<'a, T>>) {
+        let mut b = b.into();
+        for mut col in b.column_iter_mut() {
+            let mut col_vec = col.clone_owned();
+            self.solve_mut(&mut col_vec);
+            col.copy_from(&col_vec);
+        }
+    }
+}
+
 impl<T: RealField + Copy, O: SparseOrdering> SimplicialLLT<T, O> {
     /// Create a new, uninitialized factorization.
     pub fn new() -> Self {
@@ -821,55 +878,6 @@ impl<T: RealField + Copy, O: SparseOrdering> SimplicialLLT<T, O> {
         let mut dummy_diag = std::mem::take(&mut self.base.workspace.dummy_diag);
         self.base.factorize::<LltKernel>(matrix, &mut dummy_diag);
         self.base.workspace.dummy_diag = dummy_diag;
-    }
-
-    /// Solve A x = b using the current factorization.
-    pub fn solve(&self, b: &DVector<T>) -> DVector<T> {
-        if let (Some(l), Some(sym)) = (&self.base.l_matrix, &self.base.symbolic) {
-            let mut x = if !O::is_natural() {
-                let mut pb = DVector::zeros(b.len());
-                for (new_idx, &old_idx) in sym.perm.iter().enumerate() {
-                    pb[new_idx] = b[old_idx];
-                }
-                pb
-            } else {
-                b.clone()
-            };
-
-            spsolve_csc_lower_triangular(Op::NoOp(l), &mut x).unwrap();
-
-            let n = x.len();
-            let l_col_offsets = l.col_offsets();
-            let l_row_indices = l.row_indices();
-            let l_values = l.values();
-
-            for i in (0..n).rev() {
-                let col_start = l_col_offsets[i];
-                let col_end = l_col_offsets[i + 1];
-                let l_ii = l_values[col_start];
-
-                let mut dot = T::zero();
-                for idx in (col_start + 1)..col_end {
-                    let j = l_row_indices[idx];
-                    let val = l_values[idx];
-                    dot += val * x[j];
-                }
-
-                x[i] = (x[i] - dot) / l_ii;
-            }
-
-            if !O::is_natural() {
-                let mut x_full = DVector::zeros(x.len());
-                for (new_idx, &old_idx) in sym.perm.iter().enumerate() {
-                    x_full[old_idx] = x[new_idx];
-                }
-                x_full
-            } else {
-                x
-            }
-        } else {
-            DVector::zeros(b.len())
-        }
     }
 
     /// Compute the determinant from the current factorization.
@@ -908,46 +916,9 @@ pub struct SimplicialLDLT<T: RealField + Copy, O: SparseOrdering = AmdOrdering> 
     d_diag: Option<DVector<T>>, // Diagonal D
 }
 
-impl<T: RealField + Copy, O: SparseOrdering> SimplicialLDLT<T, O> {
-    /// Create a new, uninitialized factorization.
-    pub fn new() -> Self {
-        Self {
-            base: SimplicialCholeskyBase::new(),
-            d_diag: None,
-        }
-    }
-
-    /// Indicate whether the input stores the full symmetric pattern.
-    pub fn set_assume_symmetric(&mut self, assume_symmetric: bool) {
-        self.base.set_assume_symmetric(assume_symmetric);
-    }
-
-    /// Indicate whether the input stores the lower triangle of a self-adjoint matrix.
-    pub fn set_self_adjoint_view(&mut self, self_adjoint_view: bool) {
-        self.base.set_self_adjoint_view(self_adjoint_view);
-    }
-
-    /// Analyze the pattern and factorize the matrix.
-    pub fn compute(&mut self, matrix: &CscMatrix<T>) {
-        self.analyze_pattern(matrix);
-        self.factorize(matrix);
-    }
-
-    /// Analyze the sparsity pattern for later factorization.
-    pub fn analyze_pattern(&mut self, matrix: &CscMatrix<T>) {
-        self.base.analyze_pattern(matrix, true);
-    }
-
-    /// Factorize a matrix with a previously analyzed pattern.
-    pub fn factorize(&mut self, matrix: &CscMatrix<T>) {
-        let n = matrix.nrows();
-        let mut d_diag = DVector::zeros(n);
-        self.base.factorize::<LdltKernel>(matrix, d_diag.as_mut_slice());
-        self.d_diag = Some(d_diag);
-    }
-
-    /// Solve A x = b using the current factorization.
-    pub fn solve(&self, b: &DVector<T>) -> DVector<T> {
+impl<T: RealField + Copy, O: SparseOrdering> DirectSparseSolver<T> for SimplicialLDLT<T, O> {
+    fn solve_mut<'a>(&'a self, b: impl Into<DVectorViewMut<'a, T>>) {
+        let mut b = b.into();
         if let (Some(l), Some(d), Some(sym)) = (&self.base.l_matrix, &self.d_diag, &self.base.symbolic) {
             let mut x = if !O::is_natural() {
                 let mut pb = DVector::zeros(b.len());
@@ -956,7 +927,7 @@ impl<T: RealField + Copy, O: SparseOrdering> SimplicialLDLT<T, O> {
                 }
                 pb
             } else {
-                b.clone()
+                b.clone_owned()
             };
 
             let n = x.len();
@@ -994,17 +965,61 @@ impl<T: RealField + Copy, O: SparseOrdering> SimplicialLDLT<T, O> {
             }
 
             if !O::is_natural() {
-                let mut x_full = DVector::zeros(x.len());
                 for (new_idx, &old_idx) in sym.perm.iter().enumerate() {
-                    x_full[old_idx] = x[new_idx];
+                    b[old_idx] = x[new_idx];
                 }
-                x_full
             } else {
-                x
+                b.copy_from(&x);
             }
-        } else {
-            DVector::zeros(b.len())
         }
+    }
+
+    fn solve_matrix_mut<'a>(&'a self, b: impl Into<DMatrixViewMut<'a, T>>) {
+        let mut b = b.into();
+        for mut col in b.column_iter_mut() {
+            let mut col_vec = col.clone_owned();
+            self.solve_mut(&mut col_vec);
+            col.copy_from(&col_vec);
+        }
+    }
+}
+
+impl<T: RealField + Copy, O: SparseOrdering> SimplicialLDLT<T, O> {
+    /// Create a new, uninitialized factorization.
+    pub fn new() -> Self {
+        Self {
+            base: SimplicialCholeskyBase::new(),
+            d_diag: None,
+        }
+    }
+
+    /// Indicate whether the input stores the full symmetric pattern.
+    pub fn set_assume_symmetric(&mut self, assume_symmetric: bool) {
+        self.base.set_assume_symmetric(assume_symmetric);
+    }
+
+    /// Indicate whether the input stores the lower triangle of a self-adjoint matrix.
+    pub fn set_self_adjoint_view(&mut self, self_adjoint_view: bool) {
+        self.base.set_self_adjoint_view(self_adjoint_view);
+    }
+
+    /// Analyze the pattern and factorize the matrix.
+    pub fn compute(&mut self, matrix: &CscMatrix<T>) {
+        self.analyze_pattern(matrix);
+        self.factorize(matrix);
+    }
+
+    /// Analyze the sparsity pattern for later factorization.
+    pub fn analyze_pattern(&mut self, matrix: &CscMatrix<T>) {
+        self.base.analyze_pattern(matrix, true);
+    }
+
+    /// Factorize a matrix with a previously analyzed pattern.
+    pub fn factorize(&mut self, matrix: &CscMatrix<T>) {
+        let n = matrix.nrows();
+        let mut d_diag = DVector::zeros(n);
+        self.base.factorize::<LdltKernel>(matrix, d_diag.as_mut_slice());
+        self.d_diag = Some(d_diag);
     }
 
     /// Compute the determinant from the current factorization.

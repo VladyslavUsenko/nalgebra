@@ -4,7 +4,9 @@
 mod cholesky;
 pub mod ordering;
 pub mod simplicial_cholesky;
+pub mod solver;
 
 pub use cholesky::*;
 pub use simplicial_cholesky::{SimplicialLDLT, SimplicialLLT};
 pub use ordering::{AmdOrdering, NaturalOrdering, SparseOrdering};
+pub use solver::DirectSparseSolver;
